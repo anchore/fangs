@@ -3,6 +3,7 @@ package fangs
 import (
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -1125,5 +1126,148 @@ func restoreCache(t testing.TB) {
 	t.Cleanup(func() {
 		homedir.SetCacheEnable(origEnabled)
 		homedir.Reset()
+	})
+}
+
+func Test_deduplicateConfigFiles(t *testing.T) {
+	type sliceCfg struct {
+		Config  []string `mapstructure:"config"`
+		Outputs []string `mapstructure:"output"`
+	}
+
+	chdir := func(t *testing.T, dir string) {
+		t.Helper()
+		wd, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(dir))
+		t.Cleanup(func() {
+			_ = os.Chdir(wd)
+		})
+	}
+
+	t.Run("cwd is home dir", func(t *testing.T) {
+		t.Cleanup(xdg.Reload)
+		restoreCache(t)
+		homedir.SetCacheEnable(false)
+
+		home := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(home, ".my-app.yaml"), []byte("output:\n  - cyclonedx-json\n"), 0o600))
+
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+		t.Setenv("XDG_CONFIG_DIRS", "")
+		xdg.Reload()
+		chdir(t, home)
+
+		got := &sliceCfg{}
+		err := Load(NewConfig("my-app"), &cobra.Command{}, got)
+		require.NoError(t, err)
+		require.Equal(t, []string{"cyclonedx-json"}, got.Outputs)
+		require.Len(t, got.Config, 1)
+	})
+
+	t.Run("cwd is xdg app config dir", func(t *testing.T) {
+		t.Cleanup(xdg.Reload)
+		restoreCache(t)
+		homedir.SetCacheEnable(false)
+
+		base := t.TempDir()
+		xdgHome := filepath.Join(base, "xdg")
+		appCfgDir := filepath.Join(xdgHome, "my-app")
+		require.NoError(t, os.MkdirAll(appCfgDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(appCfgDir, "config.yaml"), []byte("output:\n  - spdx-json\n"), 0o600))
+
+		t.Setenv("HOME", filepath.Join(base, "empty-home"))
+		t.Setenv("XDG_CONFIG_HOME", xdgHome)
+		t.Setenv("XDG_CONFIG_DIRS", "")
+		xdg.Reload()
+		chdir(t, appCfgDir)
+
+		cfg := NewConfig("my-app")
+		cfg.Finders = append([]Finder{FindConfigYamlInCwd}, cfg.Finders...)
+
+		got := &sliceCfg{}
+		err := Load(cfg, &cobra.Command{}, got)
+		require.NoError(t, err)
+		require.Equal(t, []string{"spdx-json"}, got.Outputs)
+		require.Len(t, got.Config, 1)
+	})
+
+	t.Run("home config symlinked to xdg config", func(t *testing.T) {
+		t.Cleanup(xdg.Reload)
+		restoreCache(t)
+		homedir.SetCacheEnable(false)
+
+		base := t.TempDir()
+		home := filepath.Join(base, "home")
+		xdgHome := filepath.Join(base, "xdg")
+		appCfgDir := filepath.Join(xdgHome, "my-app")
+		work := filepath.Join(base, "work")
+		require.NoError(t, os.MkdirAll(home, 0o700))
+		require.NoError(t, os.MkdirAll(appCfgDir, 0o700))
+		require.NoError(t, os.MkdirAll(work, 0o700))
+
+		target := filepath.Join(appCfgDir, "config.yaml")
+		require.NoError(t, os.WriteFile(target, []byte("output:\n  - syft-json\n"), 0o600))
+		require.NoError(t, os.Symlink(target, filepath.Join(home, ".my-app.yaml")))
+
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", xdgHome)
+		t.Setenv("XDG_CONFIG_DIRS", "")
+		xdg.Reload()
+		chdir(t, work)
+
+		got := &sliceCfg{}
+		err := Load(NewConfig("my-app"), &cobra.Command{}, got)
+		require.NoError(t, err)
+		require.Equal(t, []string{"syft-json"}, got.Outputs)
+		require.Len(t, got.Config, 1)
+	})
+
+	t.Run("distinct cwd and home configs still merge", func(t *testing.T) {
+		t.Cleanup(xdg.Reload)
+		restoreCache(t)
+		homedir.SetCacheEnable(false)
+
+		base := t.TempDir()
+		home := filepath.Join(base, "home")
+		work := filepath.Join(base, "work")
+		require.NoError(t, os.MkdirAll(home, 0o700))
+		require.NoError(t, os.MkdirAll(work, 0o700))
+
+		require.NoError(t, os.WriteFile(filepath.Join(work, ".my-app.yaml"), []byte("output:\n  - cyclonedx-json\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(home, ".my-app.yaml"), []byte("output:\n  - spdx-json\n"), 0o600))
+
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg"))
+		t.Setenv("XDG_CONFIG_DIRS", "")
+		xdg.Reload()
+		chdir(t, work)
+
+		got := &sliceCfg{}
+		err := Load(NewConfig("my-app"), &cobra.Command{}, got)
+		require.NoError(t, err)
+		require.Equal(t, []string{"cyclonedx-json", "spdx-json"}, got.Outputs)
+		require.Len(t, got.Config, 2)
+	})
+
+	t.Run("explicit duplicate config paths", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgFile := filepath.Join(dir, "config.yaml")
+		require.NoError(t, os.WriteFile(cfgFile, []byte("output:\n  - table\n"), 0o600))
+		chdir(t, dir)
+
+		cfg := NewConfig("my-app")
+		cfg.Files = []string{"./config.yaml", cfgFile}
+
+		got := &sliceCfg{}
+		err := Load(cfg, &cobra.Command{}, got)
+		require.NoError(t, err)
+		require.Equal(t, []string{"table"}, got.Outputs)
+		require.Len(t, got.Config, 1)
+
+		cfg.MultiFile = false
+		err = Load(cfg, &cobra.Command{}, &sliceCfg{})
+		require.ErrorContains(t, err, "multiple configuration files not allowed")
 	})
 }

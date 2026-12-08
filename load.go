@@ -3,6 +3,7 @@ package fangs
 import (
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -99,20 +100,28 @@ func unmarshalRecover(v *viper.Viper, target any, opts ...viper.DecoderConfigOpt
 
 // findConfigurationFiles returns the set of configuration files to use, either directly configured
 // or found in search paths, returning files in precedence order
-func findConfigurationFiles(cfg Config) (files []string, err error) {
+func findConfigurationFiles(cfg Config) ([]string, error) {
+	var files []string
+	var seen []os.FileInfo
+
 	// load all explicitly configured files specified in cfg.Files and verify they exist
-	for _, f := range Flatten(cfg.Files...) {
-		f, err = homedir.Expand(f)
+	for i, f := range Flatten(cfg.Files...) {
+		expanded, err := homedir.Expand(f)
 		if err != nil {
 			return nil, fmt.Errorf("unable to expand path: %s", f)
 		}
-		if !fileExists(f) {
-			return nil, fmt.Errorf("file does not exist: %v", f)
+		fi := fileInfo(expanded)
+		if fi == nil {
+			return nil, fmt.Errorf("file does not exist: %v", expanded)
 		}
-		files = append(files, f)
-		if len(files) > 1 && !cfg.MultiFile {
+		if i > 0 && !cfg.MultiFile {
 			return nil, fmt.Errorf("multiple configuration files not allowed; got: %v", Flatten(cfg.Files...))
 		}
+		if containsSameFile(seen, fi) {
+			continue
+		}
+		seen = append(seen, fi)
+		files = append(files, expanded)
 	}
 
 	// only include files in search paths if direct configuration not specified
@@ -122,9 +131,11 @@ func findConfigurationFiles(cfg Config) (files []string, err error) {
 
 	for _, finder := range cfg.Finders {
 		for _, file := range finder(cfg) {
-			if !fileExists(file) {
+			fi := fileInfo(file)
+			if fi == nil || containsSameFile(seen, fi) {
 				continue
 			}
+			seen = append(seen, fi)
 			files = append(files, file)
 			if !cfg.MultiFile {
 				// if not allowing implicit config inheritance, just return the first file

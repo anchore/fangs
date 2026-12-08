@@ -40,9 +40,21 @@ func envVar(appName string, parts ...string) string {
 	return strings.ToUpper(v)
 }
 
-func fileExists(name string) bool {
+func fileInfo(name string) os.FileInfo {
 	fi, err := os.Stat(name)
-	return err == nil && !fi.IsDir()
+	if err != nil || fi.IsDir() {
+		return nil
+	}
+	return fi
+}
+
+func containsSameFile(seen []os.FileInfo, target os.FileInfo) bool {
+	for _, fi := range seen {
+		if os.SameFile(fi, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // isPromotedMethod returns true if the method with the given name is promoted from
